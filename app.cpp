@@ -28,7 +28,7 @@ Adafruit_NeoPixel led(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 //       causing unreliable TX drive. GPIO6 is a clean P2 pin with no restrictions.
 #define SERIAL_RX_PIN  4
 #define SERIAL_TX_PIN  6
-#define SERIAL_BAUD    115200
+#define SERIAL_BAUD    230400
 
 // --- WebSocket + HTTP server ---
 AsyncWebServer server(80);
@@ -38,6 +38,9 @@ static bool serverPaused = false;
 // --- Flags set from WS callback, consumed in loop() ---
 static bool pendingPaused  = false;
 static bool pendingResumed = false;
+// CLEAR ALL is momentary: unlike pause there is no "cleared" state to hold, so
+// nothing is latched in serverPaused-style state. We only relay the event once.
+static bool pendingCleared = false;
 
 void onWsEvent(AsyncWebSocket* s, AsyncWebSocketClient* client,
                AwsEventType type, void* arg, uint8_t* data, size_t len) {
@@ -51,6 +54,8 @@ void onWsEvent(AsyncWebSocket* s, AsyncWebSocketClient* client,
         } else if (len == 9 && memcmp(data, "RESUMEALL", 9) == 0) {
             serverPaused = false;
             pendingResumed = true;
+        } else if (len == 8 && memcmp(data, "CLEARALL", 8) == 0) {
+            pendingCleared = true;
         } else if (len > 3 && memcmp(data, "TX:", 3) == 0) {
             Serial.printf("[tx] sending %u bytes: %.*s\n",
                           (unsigned)(len - 3), (int)(len - 3), (const char*)data + 3);
@@ -93,6 +98,9 @@ static const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
   #btnSave:hover  { background:#111a2a; }
   #btnClear      { color:#a55; border-color:#a55; }
   #btnClear:hover { background:#2a1111; }
+  /* Brighter than CLEAR: this one affects every connected client. */
+  #btnClearAll      { color:#f55; border-color:#f55; }
+  #btnClearAll:hover { background:#2a1111; }
   #sendBar { display:flex; gap:.4em; margin-top:.4em; }
   #sendInput { flex:1; background:#000; color:#ccc; border:1px solid #444;
                padding:.3em .6em; font-family:monospace; font-size:.9em; }
@@ -113,6 +121,7 @@ static const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
   <button id='btnCopy'  onclick='doCopy()'>&#128203; COPY</button>
   <button id='btnSave'  onclick='doSave()'>&#8659; SAVE</button>
   <button id='btnClear' onclick='doClear()'>&#10005; CLEAR</button>
+  <button id='btnClearAll' onclick='doClearAll()'>&#10005; CLEAR ALL</button>
 </div>
 <div id='sendBar'>
   <input id='sendInput' type='text' placeholder='Type text to send via serial...' autocomplete='off'>
@@ -310,6 +319,20 @@ function doClear() {
 }
 function doPauseAll()  { ws.send('PAUSEALL');  }
 function doResumeAll() { ws.send('RESUMEALL'); }
+
+// Ask the server to tell every client to clear. We do NOT clear locally here:
+// the clear happens when our own 'CLEARED' broadcast arrives, so this client
+// follows exactly the same path as the others and cannot end up out of step
+// (e.g. clearing locally while the broadcast is lost).
+function doClearAll() {
+  if (!ws || ws.readyState !== 1) {
+    // No server to relay through, so fall back to clearing just this console
+    // rather than silently doing nothing.
+    doClear();
+    return;
+  }
+  ws.send('CLEARALL');
+}
 function doSend() {
   const inp = document.getElementById('sendInput');
   const txt = inp.value;
@@ -367,6 +390,12 @@ function connect2() {
     if (typeof e.data === 'string') {
       if      (e.data === 'PAUSED')  setServerPaused(true);
       else if (e.data === 'RESUMED') setServerPaused(false);
+      else if (e.data === 'CLEARED') {
+        // Broadcast clear: applies even while this client is locally paused,
+        // since it is an explicit operator action rather than stream data.
+        doClear();
+        status.innerHTML = '<span style="color:#aaa">cleared (all clients)</span>';
+      }
       else if (e.data.startsWith('TXOK:')) {
         if (!paused) appendData('\x1b[36m>> ' + e.data.substring(5) + '\x1b[0m\n');
       }
@@ -406,6 +435,12 @@ void setLed(uint8_t r, uint8_t g, uint8_t b) {
 // STA cleanly. A redundant disconnect causes a double STA-start and intermittent
 // ASSOC_FAIL. We also must NOT hard-disconnect a connection that is mid-DHCP, or
 // the AP reports ASSOC_LEAVE (reason 8) and we lose a good association.
+//
+// Deliberately does NOT pre-scan. A blocking WiFi.scanNetworks() here stalls the
+// whole boot before the status blink can start (the LED just sits on its last
+// colour), and with dual-band enabled a full 2.4+5 GHz scan takes several
+// seconds on a cold boot. WiFi.begin() scans internally anyway, so an explicit
+// scan is pure added latency.
 void wifiConnect() {
     WiFi.begin(SSID, PASSWORD);  // credentials stored for autoReconnect; scans all channels
     uint32_t start = millis();
@@ -447,8 +482,13 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
         case ARDUINO_EVENT_WIFI_STA_CONNECTED:
             Serial.printf("[%lu][wifi] associated to AP, ch %u\n",
                           (unsigned long)millis(), info.wifi_sta_connected.channel);
-            // IP not yet assigned; stay dim orange
-            setLed(80, 40, 0);
+            // Deliberately does NOT touch the LED. This runs in the WiFi event
+            // task and used to set a dim orange here, which fought the blink
+            // driven by wifiConnect()/loop(): once associated but still waiting
+            // on DHCP, the LED got stuck on that orange instead of showing the
+            // real "not connected yet" state. The LED has exactly one owner
+            // (wifiConnect() during boot, loop() afterwards, both from
+            // WiFi.status()), so association is logged but not displayed here.
             break;
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
             Serial.printf("[%lu][wifi] got IP %s\n",
@@ -494,11 +534,21 @@ void setup() {
     WiFi.onEvent(onWifiEvent);  // must be before WiFi.mode()
     WiFi.mode(WIFI_STA);
 
-    // Regulatory domain: allow channels 1-13 (EU). Without this the driver may
-    // refuse/deprioritize channel 13 where the AP lives, causing ASSOC_FAIL.
+    // Regulatory domain: allow 2.4 GHz channels 1-13 (EU). Without this the driver
+    // may refuse/deprioritize channel 13, causing ASSOC_FAIL.
+    // NOTE: schan/nchan are documented as the allowed *2.4 GHz* channels only, so
+    // this struct cannot enable 5 GHz. POLICY_AUTO lets the AP's advertised country
+    // override us, which avoids fighting the AP over regulatory limits.
     wifi_country_t ctry = { .cc = "EU", .schan = 1, .nchan = 13,
-                            .max_tx_power = 84, .policy = WIFI_COUNTRY_POLICY_MANUAL };
+                            .max_tx_power = 84, .policy = WIFI_COUNTRY_POLICY_AUTO };
     esp_wifi_set_country(&ctry);
+
+    // The C5 is dual-band, but the band mode is a separate control from the country
+    // struct above. Without this the radio only ever scans 2.4 GHz, so the 5 GHz BSSID
+    // of a dual-band AP is invisible and we are stuck with whatever 2.4 GHz offers.
+    // WIFI_BAND_MODE_AUTO = scan/associate on 2.4 GHz + 5 GHz.
+    esp_err_t bandErr = esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+    Serial.printf("[wifi] set_band_mode(AUTO) -> %s\n", esp_err_to_name(bandErr));
 
     // Disable WiFi power-save and modem sleep. At weak signal (~-82 dBm) power-save
     // is a common cause of slow/failed association and laggy WebSocket traffic.
@@ -510,8 +560,10 @@ void setup() {
     Serial.printf("[wifi] connecting to SSID '%s' ...\n", SSID);
     uint32_t t0 = millis();
     wifiConnect();
-    Serial.printf("[wifi] associated in %lu ms, RSSI %d dBm\n",
-                  (unsigned long)(millis() - t0), WiFi.RSSI());
+    Serial.printf("[wifi] associated in %lu ms, RSSI %d dBm, ch %d (%s), BSSID %s\n",
+                  (unsigned long)(millis() - t0), WiFi.RSSI(),
+                  WiFi.channel(), WiFi.channel() <= 14 ? "2.4GHz" : "5GHz",
+                  WiFi.BSSIDstr().c_str());
 
     buildPage();              // initial build (safe here — not in event context)
     needRebuildPage = false;
@@ -551,6 +603,15 @@ void loop() {
     if (pendingResumed) {
         pendingResumed = false;
         ws.textAll("RESUMED");
+    }
+
+    // Handle CLEAR ALL broadcast. The pending batch is dropped first: those
+    // bytes were captured before the clear was requested, so delivering them
+    // after it would immediately repopulate the console the user just cleared.
+    if (pendingCleared) {
+        pendingCleared = false;
+        wsbatch_len = 0;
+        ws.textAll("CLEARED");
     }
 
     // Flush batch to all WS clients every 50ms (or when batch is full)
